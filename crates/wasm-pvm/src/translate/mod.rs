@@ -989,7 +989,7 @@ fn resolve_call_fixups(
         debug_assert!(
             matches!(&instructions[jump_idx], Instruction::LoadImmJump { value, .. } if *value == expected_addr),
             "pre-assigned jump table address mismatch: expected {expected_addr}, got {:?}",
-            &instructions[jump_idx]
+            instructions[jump_idx]
         );
 
         // Patch the offset field of LoadImmJump.
