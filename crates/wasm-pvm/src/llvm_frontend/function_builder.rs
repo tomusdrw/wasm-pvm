@@ -577,7 +577,7 @@ impl<'ctx> WasmToLlvm<'ctx> {
                 _ => Error::Located {
                     func_idx,
                     func_name: func_name.to_string(),
-                    op_offset: Some(op_offset),
+                    op_offset: Some(op_offset as usize),
                     cause: Box::new(cause),
                 },
             })?;
@@ -1781,7 +1781,12 @@ impl<'ctx> WasmToLlvm<'ctx> {
 
     fn sign_extend_in_i32(&mut self, from_bits: u32) -> Result<()> {
         let val = self.pop()?;
-        let narrow_type = self.context.custom_width_int_type(from_bits);
+        let bits = std::num::NonZeroU32::new(from_bits)
+            .ok_or_else(|| Error::Internal("sign extension with zero bit width".into()))?;
+        let narrow_type = self
+            .context
+            .custom_width_int_type(bits)
+            .map_err(|e| Error::Internal(format!("invalid custom-width int type: {e}")))?;
         let val32 = llvm_err(
             self.builder
                 .build_int_truncate(val, self.i32_type, "se_t32"),
@@ -1806,7 +1811,12 @@ impl<'ctx> WasmToLlvm<'ctx> {
 
     fn sign_extend_in_i64(&mut self, from_bits: u32) -> Result<()> {
         let val = self.pop()?;
-        let narrow_type = self.context.custom_width_int_type(from_bits);
+        let bits = std::num::NonZeroU32::new(from_bits)
+            .ok_or_else(|| Error::Internal("sign extension with zero bit width".into()))?;
+        let narrow_type = self
+            .context
+            .custom_width_int_type(bits)
+            .map_err(|e| Error::Internal(format!("invalid custom-width int type: {e}")))?;
         let narrow = llvm_err(
             self.builder
                 .build_int_truncate(val, narrow_type, "se_narrow"),
