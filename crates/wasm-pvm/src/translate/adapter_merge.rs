@@ -204,7 +204,7 @@ impl<'a> ParsedModule<'a> {
                     }
                 }
                 wasmparser::Payload::ImportSection(reader) => {
-                    for import in reader {
+                    for import in reader.into_imports() {
                         let import =
                             import.map_err(|e| Error::Internal(format!("{label} import: {e}")))?;
                         match import.ty {
@@ -657,6 +657,7 @@ fn encode_ref_type(rt: wasmparser::RefType) -> wasm_encoder::RefType {
 fn encode_type_ref(tr: &wasmparser::TypeRef) -> wasm_encoder::EntityType {
     match tr {
         wasmparser::TypeRef::Func(idx) => wasm_encoder::EntityType::Function(*idx),
+        wasmparser::TypeRef::FuncExact(idx) => wasm_encoder::EntityType::FunctionExact(*idx),
         wasmparser::TypeRef::Table(t) => wasm_encoder::EntityType::Table(encode_table_type(t)),
         wasmparser::TypeRef::Memory(m) => wasm_encoder::EntityType::Memory(encode_memory_type(m)),
         wasmparser::TypeRef::Global(g) => wasm_encoder::EntityType::Global(encode_global_type(*g)),
@@ -696,17 +697,17 @@ fn encode_global_type(g: wasmparser::GlobalType) -> wasm_encoder::GlobalType {
 }
 
 fn encode_const_expr(expr: &wasmparser::ConstExpr) -> Result<wasm_encoder::ConstExpr> {
-    let mut reader = expr.get_binary_reader();
+    let mut ops = wasmparser::OperatorsReader::new(expr.get_binary_reader());
     let mut bytes = Vec::new();
-    while !reader.eof() {
-        let start = reader.current_position();
-        let op = reader
-            .read_operator()
+    while !ops.eof() {
+        let start = ops.get_binary_reader().current_position();
+        let op = ops
+            .read()
             .map_err(|e| Error::Internal(format!("const expr read error: {e}")))?;
         if matches!(op, wasmparser::Operator::End) {
             break;
         }
-        let end = reader.current_position();
+        let end = ops.get_binary_reader().current_position();
         // Get the raw bytes of this operator from the binary reader.
         let raw = expr
             .get_binary_reader()
@@ -725,7 +726,11 @@ fn encode_const_expr(expr: &wasmparser::ConstExpr) -> Result<wasm_encoder::Const
 
 fn encode_export_kind(kind: wasmparser::ExternalKind) -> wasm_encoder::ExportKind {
     match kind {
-        wasmparser::ExternalKind::Func => wasm_encoder::ExportKind::Func,
+        // wasm-encoder's ExportKind has no exact-func variant; a function
+        // export encodes identically either way.
+        wasmparser::ExternalKind::Func | wasmparser::ExternalKind::FuncExact => {
+            wasm_encoder::ExportKind::Func
+        }
         wasmparser::ExternalKind::Table => wasm_encoder::ExportKind::Table,
         wasmparser::ExternalKind::Memory => wasm_encoder::ExportKind::Memory,
         wasmparser::ExternalKind::Global => wasm_encoder::ExportKind::Global,
@@ -803,9 +808,9 @@ fn encode_element(
 }
 
 fn eval_const_ref(expr: &wasmparser::ConstExpr) -> Option<u32> {
-    let mut reader = expr.get_binary_reader();
-    while !reader.eof() {
-        if let Ok(op) = reader.read_operator() {
+    let mut ops = wasmparser::OperatorsReader::new(expr.get_binary_reader());
+    while !ops.eof() {
+        if let Ok(op) = ops.read() {
             match op {
                 wasmparser::Operator::RefFunc { function_index } => return Some(function_index),
                 wasmparser::Operator::End => break,
@@ -1180,10 +1185,30 @@ fn encode_block_type(bt: wasmparser::BlockType, type_remap: &[u32]) -> wasm_enco
 }
 
 fn encode_memarg(memarg: &wasmparser::MemArg) -> wasm_encoder::MemArg {
+    let target = match memarg.target {
+        wasmparser::MemArgTarget::Memory(index) => wasm_encoder::MemArgTarget::Memory(index),
+        wasmparser::MemArgTarget::Array(_) => {
+            // GC-array memory operands cannot be represented in PVM; fall back
+            // to linear memory 0 like the other unsupported-ref-type paths.
+            tracing::warn!("GC array memory target in adapter merge, falling back to memory 0");
+            wasm_encoder::MemArgTarget::Memory(0)
+        }
+    };
+    let ordering = memarg.ordering.map(|o| match o {
+        wasmparser::MemArgOrdering::Op(ord) => wasm_encoder::MemArgOrdering::Op(match ord {
+            wasmparser::Ordering::SeqCst => wasm_encoder::Ordering::SeqCst,
+            wasmparser::Ordering::AcqRel => wasm_encoder::Ordering::AcqRel,
+        }),
+        wasmparser::MemArgOrdering::Rmw(ord) => wasm_encoder::MemArgOrdering::Rmw(match ord {
+            wasmparser::Ordering::SeqCst => wasm_encoder::Ordering::SeqCst,
+            wasmparser::Ordering::AcqRel => wasm_encoder::Ordering::AcqRel,
+        }),
+    });
     wasm_encoder::MemArg {
         offset: memarg.offset,
         align: u32::from(memarg.align),
-        memory_index: memarg.memory,
+        target,
+        ordering,
     }
 }
 
@@ -1199,7 +1224,7 @@ fn encode_heap_type(hty: wasmparser::HeapType) -> wasm_encoder::HeapType {
                 ty: wasm_encoder::AbstractHeapType::Func,
             },
         },
-        wasmparser::HeapType::Concrete(idx) => {
+        wasmparser::HeapType::Concrete(idx) | wasmparser::HeapType::Exact(idx) => {
             let module_idx = idx.as_module_index().unwrap_or_else(|| {
                 tracing::warn!(
                     "concrete heap type without module index in adapter merge, falling back to 0"

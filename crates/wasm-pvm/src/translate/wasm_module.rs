@@ -211,7 +211,7 @@ impl<'a> WasmModule<'a> {
                     }
                 }
                 Payload::ImportSection(reader) => {
-                    for import in reader {
+                    for import in reader.into_imports() {
                         let import = import?;
                         if let wasmparser::TypeRef::Func(type_idx) = import.ty {
                             num_imported_funcs += 1;
@@ -757,9 +757,9 @@ fn scan_needs_memory_size_global(functions: &[FunctionBody<'_>]) -> Result<bool>
 }
 
 fn eval_const_i32(expr: &wasmparser::ConstExpr) -> Result<i32> {
-    let mut reader = expr.get_binary_reader();
-    while !reader.eof() {
-        match reader.read_operator()? {
+    let mut ops = wasmparser::OperatorsReader::new(expr.get_binary_reader());
+    while !ops.eof() {
+        match ops.read()? {
             wasmparser::Operator::I32Const { value } => return Ok(value),
             wasmparser::Operator::End => break,
             _ => {}
@@ -778,12 +778,12 @@ fn eval_const_i32(expr: &wasmparser::ConstExpr) -> Result<i32> {
 /// function after validation — we have to inspect the trailing operator and
 /// require `End`, not just return on the first literal.
 fn eval_const_global_init(expr: &wasmparser::ConstExpr) -> Result<i64> {
-    let mut reader = expr.get_binary_reader();
-    if reader.eof() {
+    let mut ops = wasmparser::OperatorsReader::new(expr.get_binary_reader());
+    if ops.eof() {
         // Empty const-expr; treat as zero (no value produced).
         return Ok(0);
     }
-    let value = match reader.read_operator()? {
+    let value = match ops.read()? {
         wasmparser::Operator::I32Const { value } => i64::from(value),
         wasmparser::Operator::I64Const { value } => value,
         // `End` alone produces no value — zero is the only sensible default.
@@ -797,7 +797,7 @@ fn eval_const_global_init(expr: &wasmparser::ConstExpr) -> Result<i64> {
     // Reject extended-const-expression tails (e.g. an `i32.add` after a literal
     // pair) instead of silently using only the first literal. The const-expr
     // must consist of exactly one literal followed by `End`.
-    match reader.read_operator()? {
+    match ops.read()? {
         wasmparser::Operator::End => Ok(value),
         other => Err(Error::Unsupported(format!(
             "unsupported global init expression: trailing operator {other:?} after literal (only single-literal i32.const/i64.const initializers are supported)"
@@ -806,9 +806,9 @@ fn eval_const_global_init(expr: &wasmparser::ConstExpr) -> Result<i64> {
 }
 
 fn eval_const_ref(expr: &wasmparser::ConstExpr) -> Option<u32> {
-    let mut reader = expr.get_binary_reader();
-    while !reader.eof() {
-        if let Ok(op) = reader.read_operator() {
+    let mut ops = wasmparser::OperatorsReader::new(expr.get_binary_reader());
+    while !ops.eof() {
+        if let Ok(op) = ops.read() {
             match op {
                 wasmparser::Operator::RefFunc { function_index } => return Some(function_index),
                 wasmparser::Operator::End => break,
